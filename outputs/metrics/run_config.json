@@ -1,0 +1,10 @@
+{
+  "output_dir": "outputs",
+  "seed": 42,
+  "batch_size": 128,
+  "epochs": 5,
+  "adv_epochs": 3,
+  "adv_epsilon": 0.2,
+  "pgd_alpha": 0.01,
+  "pgd_steps": 20
+}
