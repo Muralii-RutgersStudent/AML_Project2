@@ -161,6 +161,15 @@ Using device: cpu
 [adversarial] attack=pgd eps=0.20 acc=0.5242
 [adversarial] attack=pgd eps=0.25 acc=0.0994
 [adversarial] attack=pgd eps=0.30 acc=0.0048
+Running per-class analysis...
+Per-class analysis done.
+Running confidence analysis...
+
+Confidence Summary (Standard CNN, eps=0.2):
+Attack    Correct Pred Conf  Wrong Pred Conf
+Clean                0.9936           0.7186
+FGSM                 0.7780           0.7979
+PGD                  0.7376           0.9279
 Saved artifacts:
 - Plots: outputs/plots
 - Metrics: outputs/metrics

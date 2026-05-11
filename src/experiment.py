@@ -283,6 +283,143 @@ def plot_robustness_bar(table_rows: list[dict], output_path: Path) -> None:
     plt.close(fig)
 
 
+def per_class_accuracy(
+    model: nn.Module,
+    criterion: nn.Module,
+    data_loader: DataLoader,
+    device: torch.device,
+    attack: str,
+    epsilon: float,
+    alpha: float = 0.01,
+    steps: int = 20,
+) -> dict[int, float]:
+    model.eval()
+    correct_per_class = {i: 0 for i in range(10)}
+    total_per_class = {i: 0 for i in range(10)}
+
+    for images, labels in data_loader:
+        images, labels = images.to(device), labels.to(device)
+
+        if attack == "clean":
+            with torch.no_grad():
+                preds = model(images).argmax(dim=1)
+        elif attack == "fgsm":
+            adv = fgsm_attack(model, criterion, images, labels, epsilon)
+            with torch.no_grad():
+                preds = model(adv).argmax(dim=1)
+        elif attack == "pgd":
+            adv = pgd_attack(model, criterion, images, labels, epsilon, alpha, steps)
+            with torch.no_grad():
+                preds = model(adv).argmax(dim=1)
+        else:
+            raise ValueError(f"Unsupported attack: {attack}")
+
+        for label, pred in zip(labels.cpu(), preds.cpu()):
+            class_id = label.item()
+            total_per_class[class_id] += 1
+            correct_per_class[class_id] += int(pred == label)
+
+    return {c: correct_per_class[c] / total_per_class[c] for c in range(10)}
+
+
+def plot_per_class(results_dict: dict[str, dict[int, float]], output_path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(10, 5))
+    x = np.arange(10)
+    width = 0.25
+    colors = ["steelblue", "darkorange", "green"]
+
+    for i, (label, accs) in enumerate(results_dict.items()):
+        vals = [accs[c] for c in range(10)]
+        ax.bar(x + i * width, vals, width, label=label, color=colors[i])
+
+    ax.set_xticks(x + width)
+    ax.set_xticklabels([str(i) for i in range(10)])
+    ax.set_xlabel("Digit Class (0 to 9)", fontsize=12)
+    ax.set_ylabel("Accuracy", fontsize=12)
+    ax.set_title("Per-Class Accuracy: Clean vs FGSM vs PGD (Standard CNN, eps=0.2)", fontsize=13)
+    ax.set_ylim(0, 1.05)
+    ax.legend(fontsize=10)
+    ax.grid(axis="y", alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=220)
+    plt.close(fig)
+
+
+def confidence_analysis(
+    model: nn.Module,
+    criterion: nn.Module,
+    data_loader: DataLoader,
+    device: torch.device,
+    attack: str,
+    epsilon: float,
+    alpha: float = 0.01,
+    steps: int = 20,
+    n_batches: int = 5,
+) -> tuple[float, float]:
+    import torch.nn.functional as F
+
+    model.eval()
+    conf_correct: list[float] = []
+    conf_wrong: list[float] = []
+
+    for i, (images, labels) in enumerate(data_loader):
+        if i >= n_batches:
+            break
+        images, labels = images.to(device), labels.to(device)
+
+        if attack == "clean":
+            with torch.no_grad():
+                logits = model(images)
+        elif attack == "fgsm":
+            adv = fgsm_attack(model, criterion, images, labels, epsilon)
+            with torch.no_grad():
+                logits = model(adv)
+        elif attack == "pgd":
+            adv = pgd_attack(model, criterion, images, labels, epsilon, alpha, steps)
+            with torch.no_grad():
+                logits = model(adv)
+        else:
+            raise ValueError(f"Unsupported attack: {attack}")
+
+        probs = F.softmax(logits, dim=1)
+        max_conf, preds = probs.max(dim=1)
+
+        for conf, pred, label in zip(max_conf.cpu(), preds.cpu(), labels.cpu()):
+            if pred == label:
+                conf_correct.append(conf.item())
+            else:
+                conf_wrong.append(conf.item())
+
+    avg_correct = sum(conf_correct) / len(conf_correct) if conf_correct else 0.0
+    avg_wrong = sum(conf_wrong) / len(conf_wrong) if conf_wrong else 0.0
+    return avg_correct, avg_wrong
+
+
+def plot_confidence(conf_data: dict[str, tuple[float, float]], output_path: Path) -> None:
+    attacks = list(conf_data.keys())
+    correct_bars = [conf_data[a][0] for a in attacks]
+    wrong_bars = [conf_data[a][1] for a in attacks]
+
+    x = np.arange(len(attacks))
+    width = 0.35
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.bar(x - width / 2, correct_bars, width, label="Correct Predictions", color="steelblue")
+    ax.bar(x + width / 2, wrong_bars, width, label="Wrong Predictions", color="crimson")
+    ax.set_xticks(x)
+    ax.set_xticklabels(attacks, fontsize=12)
+    ax.set_ylim(0, 1.05)
+    ax.set_ylabel("Average Max Softmax Confidence", fontsize=11)
+    ax.set_title(
+        "Model Confidence on Correct vs Wrong Predictions Under Attack",
+        fontsize=12,
+    )
+    ax.legend(fontsize=10)
+    ax.grid(axis="y", alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=220)
+    plt.close(fig)
+
+
 def save_csv(rows: list[dict], path: Path, fieldnames: list[str]) -> None:
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -392,6 +529,60 @@ def main() -> None:
                     f"acc={acc:.4f}"
                 )
 
+    # Per-class breakdown (standard model, eps=0.2)
+    print("Running per-class analysis...")
+    pc_results = {
+        "Clean": per_class_accuracy(
+            standard_model, criterion, test_loader, device, "clean", epsilon=0.0
+        ),
+        "FGSM": per_class_accuracy(
+            standard_model, criterion, test_loader, device, "fgsm", epsilon=0.2
+        ),
+        "PGD": per_class_accuracy(
+            standard_model,
+            criterion,
+            test_loader,
+            device,
+            "pgd",
+            epsilon=0.2,
+            alpha=args.pgd_alpha,
+            steps=args.pgd_steps,
+        ),
+    }
+    plot_per_class(pc_results, plots_dir / "per_class_accuracy.png")
+    with (metrics_dir / "per_class_accuracy.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["attack"] + [str(i) for i in range(10)])
+        for attack_name, accs in pc_results.items():
+            writer.writerow([attack_name] + [f"{accs[i]:.4f}" for i in range(10)])
+    print("Per-class analysis done.")
+
+    # Confidence analysis (standard model, eps=0.2)
+    print("Running confidence analysis...")
+    conf_data = {
+        "Clean": confidence_analysis(
+            standard_model, criterion, test_loader, device, "clean", epsilon=0.0
+        ),
+        "FGSM": confidence_analysis(
+            standard_model, criterion, test_loader, device, "fgsm", epsilon=0.2
+        ),
+        "PGD": confidence_analysis(
+            standard_model,
+            criterion,
+            test_loader,
+            device,
+            "pgd",
+            epsilon=0.2,
+            alpha=args.pgd_alpha,
+            steps=args.pgd_steps,
+        ),
+    }
+    plot_confidence(conf_data, plots_dir / "confidence_analysis.png")
+    print("\nConfidence Summary (Standard CNN, eps=0.2):")
+    print(f"{'Attack':<8} {'Correct Pred Conf':>18} {'Wrong Pred Conf':>16}")
+    for attack_name, (c, w) in conf_data.items():
+        print(f"{attack_name:<8} {c:>18.4f} {w:>16.4f}")
+
     table_rows = [
         {
             "model": "standard",
@@ -470,4 +661,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
